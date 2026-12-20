@@ -1,137 +1,81 @@
-#include <cerrno>
-#include <cstddef>
-#include <exception>
-#include <iostream>
-
-#include <poll.h>
-#include <stdexcept>
-#include <string_view>
-#include <variant>
-
 #include "server.hpp"
-#include "udp_session.hpp"
-#include "udp_socket.hpp"
+
+#include <array>
+#include <cerrno>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+#include <sys/socket.h>
+
 #include "command.hpp"
 
 namespace auth
 {
 namespace server
 {
-
-namespace
+Server::Server(std::string_view adminUsername, std::string_view adminPassword,
+    const int port, const std::atomic<bool>& running)
+    : running_(running),
+      store_(adminUsername, adminPassword),
+      socket_(port),
+      session_{}
 {
-
-std::string_view bytes_to_string(const UdpSession::Bytes& bytes)
-{
-    std::string_view str{reinterpret_cast<const char*>(bytes.data()),
-        bytes.size()};
-    str = str.substr(0, str.find_last_not_of(" \t\n\r\f\v") + 1);
-    return str;
-}
-
-UdpSession::Bytes string_to_bytes(std::string_view str)
-{
-    UdpSession::Bytes bytes{};
-    bytes.reserve(str.size());
-    for (const auto c : str)
-    {
-        const auto byte{static_cast<std::byte>(static_cast<unsigned char>(c))};
-        bytes.emplace_back(byte);
-    }
-    return bytes;
-}
-
-std::string process_command(std::string_view income)
-{
-    std::string answer{"not implemented\n"};
-    try
-    {
-        Command command{income};
-        const auto vargs = command.GetArgs();
-        if (std::holds_alternative<args::Login>(vargs))
-        {
-            // TODO: обработайте команду login
-            [[maybe_unused]] const auto args = std::get<args::Login>(vargs);
-        }
-        else if (std::holds_alternative<args::Logout>(vargs))
-        {
-            // TODO: обработайте команду logout
-            [[maybe_unused]] const auto args = std::get<args::Logout>(vargs);
-        }
-        else if (std::holds_alternative<args::Adduser>(vargs))
-        {
-            // TODO: обработайте команду adduser
-            [[maybe_unused]] const auto args = std::get<args::Adduser>(vargs);
-        }
-        else if (std::holds_alternative<args::Deluser>(vargs))
-        {
-            // TODO: обработайте команду deluser
-            [[maybe_unused]] const auto args = std::get<args::Deluser>(vargs);
-        }
-    }
-    catch (const std::exception& err)
-    {
-        answer = std::string("error: ") + err.what() + '\n';
-    }
-    return answer;
-}
-
-} // namespace
-
-Server::Server(std::string_view adminUsername,
-    [[maybe_unused]] std::string_view adminPassword, const int port,
-    const std::atomic<bool>& running)
-    : running_(running), socket_(port), session_(socket_)
-{
-    // TODO: добавьте администратора с именем и паролем
-    // из параметров конструктора
     std::cout << "Add administrator user '" << adminUsername << "/***'\n";
     std::cout << "Listening on port " << port << '\n';
 }
 
 void Server::Run()
 {
-    pollfd handlers[1] = {{socket_.Handler(), POLLIN, 0}};
-
-    while (running_.load())
+    while (running_.load(std::memory_order_relaxed))
     {
-        const int timeoutMs = 100;
-        const int pollResult = poll(handlers, 1, timeoutMs);
-
-        if (pollResult < 0)
-        {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-            throw std::runtime_error("failed to poll");
-        }
-        else if (pollResult == 0)
-        {
-            continue;
-        }
-        else if (handlers[0].revents & POLLIN)
-        {
-            ProcessIncome();
-        }
+        ProcessIncome();
     }
+}
+
+void Server::Stop()
+{
+    shutdown(socket_.Handler(), SHUT_RDWR);
 }
 
 void Server::ProcessIncome()
 {
+    std::array<char, 4096> buffer{};
+    sockaddr_storage peerAddr{};
+    socklen_t peerLen = sizeof(peerAddr);
+
+    const ssize_t received = recvfrom(socket_.Handler(), buffer.data(),
+        buffer.size() - 1, 0, reinterpret_cast<sockaddr*>(&peerAddr),
+        &peerLen);
+    if (received < 0)
+    {
+        if (errno == EINTR || !running_.load(std::memory_order_relaxed))
+        {
+            return;
+        }
+        std::cerr << "recvfrom failed\n";
+        return;
+    }
+
+    std::string_view raw{buffer.data(), static_cast<std::size_t>(received)};
+    while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r'))
+    {
+        raw.remove_suffix(1);
+    }
+
+    std::string response{};
     try
     {
-        const auto incomeRaw{session_.Receive()};
-        const auto income{bytes_to_string(incomeRaw)};
-        const auto outcome{process_command(income)};
-        auto outcomeRaw{string_to_bytes(outcome)};
-        session_.Reply(outcomeRaw);
+        const Command cmd{raw};
+        response = core::ExecuteCommand(store_, cmd);
     }
     catch (const std::exception& err)
     {
-        std::cerr << "Error while processing income: " << err.what() << '\n';
+        response = std::string{"error: "} + err.what() + "\n";
     }
-}
 
+    sendto(socket_.Handler(), response.data(), response.size(), 0,
+        reinterpret_cast<const sockaddr*>(&peerAddr), peerLen);
+}
 } // namespace server
 } // namespace auth
